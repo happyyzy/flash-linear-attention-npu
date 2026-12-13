@@ -31,6 +31,7 @@ A2/A3 将四个布尔参数传入 arch22 模板，在 Stage 0 使用 `if constex
 任务域为 `[0,B*HV)`：`batch=task/HV`，`hv=task%HV`，`hk=hv/(HV/HK)`。
 所有计算均为 Vector，沿用既有 AIV-only 分核；不使用 Cube、L1、L0 或私有 GM workspace。
 host 按可用 AIV 数限制 blockDim，任务按连续区间均匀分配。
+每核只为首个任务计算一次序列长度前缀和，完成一条请求的最后一个头后累加该请求的长度。
 例如 B=2、HK=2、HV=4 时共 8 个独立任务，每个任务独占一个请求和 value head。
 
 ### Stage 0：Vector，输入准备
@@ -43,10 +44,11 @@ g=None 时直接依据输入地址跳过 gate 读取，不在 tiling 中另存�
 
 ### Stage 1：Vector，逐 token 递推与写回
 
-初始 State 由 accepted token 对应索引读入，按 State stride 搬入 FP32 bank。
+初始 State 由 accepted token 对应索引读入，在首个窗口中与门控计算和 Q/K 归一化重叠。
 每 token 顺序为 `S_decay=exp(g_eff)*S_prev`、`delta=(v-S_decay@k)*beta_eff`、
 `S_next=S_decay+outer(delta,k)`、`out=S_next@(q*scale)`；这里的行点积由 Vector
-乘法和固定归约实现。状态在两份 FP32 bank 间交替，归约临时值复用已消费的 source bank。
+乘法和固定归约实现。每行先计算前半行的乘积，再用 MulAddDst 累加后半行的乘积，
+最后用 WholeReduceSum 归约。状态在两份 FP32 bank 间交替，归约临时值复用已消费的 source bank。
 BF16 checkpoint 放到已消费 source bank 的上半区，FP32 checkpoint 直接使用目标 bank，
 只有 checkpoint 舍入，递推状态不量化。每个有效 token 的 out/State 各写回一次。
 
@@ -61,8 +63,11 @@ broadcast、beta/gate/临时向量、两份 BF16 输出和 metadata。
 每 task 的初始 State 从 GM 读一次，每窗口 Q/K/V 各读一次；beta/gate/indices
 按窗口收集。MTE2→V ready 按 raw bank 与 Q/K/V 分配；V→MTE2 free 保护 raw bank
 覆写。V→MTE3 ready 与 MTE3→V free 分别按 State bank 和输出 bank 配对。
-task 复用前使用 V→MTE2 与 MTE3→MTE2 闭环，metadata 使用 S→V 同步。
-所有 EventID 由 AllocEventID 分配，在 task 尾等待 pending，再在 kernel 尾 ReleaseEventID。
+每个 token 在复用两份 State bank 前均已等待相应的 MTE3→V 事件，结束时最多只有一份
+State 仍在写回。下一任务选择另一份 bank，在 V→MTE2 事件后搬入初始状态。
+不同任务对应不同头或互不冲突的请求槽，因此旧状态写回可以和下一任务的初始状态读取重叠。
+首个窗口在消费 Q 的 MTE2→V 事件后复用该事件，在递推前等待 State 就绪。
+metadata 使用 S→V 同步。kernel 结束时等待剩余写回并释放事件。
 V 内读写复用使用 PIPE_V barrier；跨 pipe 依赖由硬事件表达。
 窗口尾只消费有效 count，后续窗口复用遵循同一 ready/free 协议。
 

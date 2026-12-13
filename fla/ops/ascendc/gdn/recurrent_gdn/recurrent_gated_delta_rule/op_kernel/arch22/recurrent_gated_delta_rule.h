@@ -111,7 +111,6 @@ public:
         scalarToVector_ = pipe_->AllocEventID<HardEvent::S_V>();
         vectorToScalar_ = pipe_->AllocEventID<HardEvent::V_S>();
         taskUbFree_ = pipe_->AllocEventID<HardEvent::V_MTE2>();
-        taskGmFree_ = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
     }
 
     __aicore__ inline void Process()
@@ -122,14 +121,18 @@ public:
         const uint64_t remainder = td_.taskCount % blocks;
         const uint64_t begin = block * quotient + (block < remainder ? block : remainder);
         const uint64_t end = begin + quotient + (block < remainder ? 1 : 0);
+        // A core owns a contiguous interval of heads. Advance the packed
+        // token offset only when the interval reaches the next request.
+        uint64_t start = lengths_.GetValue(0);
+        const uint64_t firstBatch = begin / td_.valueHeads;
+        for (uint64_t b = 0; b < firstBatch; ++b) start += lengths_.GetValue(b + 1);
         for (uint64_t task = begin; task < end; ++task) {
             const uint64_t batch = task / td_.valueHeads;
             const uint64_t head = task % td_.valueHeads;
             const int32_t length = lengths_.GetValue(batch + 1);
             if (length == 0) continue;
-            uint64_t start = lengths_.GetValue(0);
-            for (uint64_t b = 0; b < batch; ++b) start += lengths_.GetValue(b + 1);
             RunHead(batch, head, start, static_cast<uint32_t>(length));
+            if (head + 1 == td_.valueHeads) start += length;
         }
         ReleaseEvents();
     }
@@ -180,7 +183,7 @@ private:
 
     __aicore__ inline void PrepareWindow(uint32_t bank, uint64_t batch, uint64_t head,
                                          uint64_t start, uint32_t position, uint32_t count,
-                                         float aLog, float bias)
+                                         float aLog, float bias, uint64_t initial, uint32_t src)
     {
         auto betaRaw = ub_.GetWithOffset<Beta>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawBetaOffset);
         auto gateRaw = ub_.GetWithOffset<Gate>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawGateOffset);
@@ -190,14 +193,17 @@ private:
             rawPending_[bank] = false;
         }
         CopyInput(bank, kQueryInput, start, keyHead, count);
-        CopyWindowMeta(bank, batch, head, start, position, count);
-        WaitFlag<HardEvent::MTE2_V>(ready_[bank][kQueryInput]);
         CopyInput(bank, kKeyInput, start, keyHead, count);
+        CopyInput(bank, kValueInput, start, head, count);
+        WaitFlag<HardEvent::MTE2_V>(ready_[bank][kQueryInput]);
+        // Reuse the consumed Q event. The checkpoint transfer overlaps
+        // gate evaluation and Q/K normalization in the first window.
+        if (position == 0) LoadState(initial, head, src);
+        CopyWindowMeta(bank, batch, head, start, position, count);
         Cast(ub_.GetWithOffset<float>(kWindowElements, kQueryOffset),
              ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes),
              RoundMode::CAST_NONE, count * kHeadDim);
         WaitFlag<HardEvent::MTE2_V>(ready_[bank][kKeyInput]);
-        CopyInput(bank, kValueInput, start, head, count);
         Cast(ub_.GetWithOffset<float>(kWindowElements, kKeyOffset),
              ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes + kRawInputBytes),
              RoundMode::CAST_NONE, count * kHeadDim);
@@ -352,25 +358,30 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void LoadState(uint64_t slot, uint64_t head)
+    __aicore__ inline void LoadState(uint64_t slot, uint64_t head, uint32_t bank)
     {
         SetFlag<HardEvent::V_MTE2>(taskUbFree_);
         WaitFlag<HardEvent::V_MTE2>(taskUbFree_);
-        SetFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
-        WaitFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
         DataCopyExtParams params{kHeadDim, static_cast<uint32_t>(kHeadDim * sizeof(State)),
             static_cast<uint32_t>((td_.stateStrides[2] - kHeadDim) * sizeof(State)), 0, 0};
         DataCopyPadExtParams<State> padding{false, 0, 0, 0};
         const uint64_t stateOffset = slot * td_.stateStrides[0] + head * td_.stateStrides[1];
         if constexpr (std::is_same<State, float>::value) {
-            DataCopyPad(ub_.GetWithOffset<float>(kStateElements, 0), state_[stateOffset], params, padding);
+            DataCopyPad(ub_.GetWithOffset<float>(kStateElements, bank * kStateBankBytes),
+                        state_[stateOffset], params, padding);
         } else {
-            DataCopyPad(ub_.GetWithOffset<State>(kStateElements, kSnapshotOffset), state_[stateOffset], params, padding);
+            DataCopyPad(ub_.GetWithOffset<State>(kStateElements, bank * kStateBankBytes + kSnapshotOffset),
+                        state_[stateOffset], params, padding);
         }
         SetFlag<HardEvent::MTE2_V>(ready_[0][kQueryInput]);
+    }
+
+    __aicore__ inline void WaitState(uint32_t bank)
+    {
         WaitFlag<HardEvent::MTE2_V>(ready_[0][kQueryInput]);
         if constexpr (!std::is_same<State, float>::value) {
-            Cast(ub_.GetWithOffset<float>(kStateElements, 0), ub_.GetWithOffset<State>(kStateElements, kSnapshotOffset),
+            Cast(ub_.GetWithOffset<float>(kStateElements, bank * kStateBankBytes),
+                 ub_.GetWithOffset<State>(kStateElements, bank * kStateBankBytes + kSnapshotOffset),
                  RoundMode::CAST_NONE, kStateElements);
             PipeBarrier<PIPE_V>();
         }
@@ -380,15 +391,12 @@ private:
                                     LocalTensor<float> vector, LocalTensor<float> product)
     {
         // The reclaimed source State bank is disjoint from matrix and dst.
-        for (uint32_t half = 0; half < kHeadDim; half += kFloatVectorElements) {
-            Mul(product[half], matrix[half], vector[half], kFloatVectorElements, kHeadDim,
-                {1, 1, 1, kRowBlocks, kRowBlocks, 0});
-        }
+        constexpr uint32_t half = kFloatVectorElements;
+        Mul(product, matrix, vector, half, kHeadDim, {1, 1, 1, kRowBlocks, kRowBlocks, 0});
         PipeBarrier<PIPE_V>();
-        Add(product[kFloatVectorElements], product, product[kFloatVectorElements],
-            kFloatVectorElements, kHeadDim, {1, 1, 1, kRowBlocks, kRowBlocks, kRowBlocks});
+        MulAddDst(product, matrix[half], vector[half], half, kHeadDim, {1, 1, 1, kRowBlocks, kRowBlocks, 0});
         PipeBarrier<PIPE_V>();
-        WholeReduceSum(dst, product[kFloatVectorElements], kFloatVectorElements, kHeadDim, 1, 1, kRowBlocks);
+        WholeReduceSum(dst, product, half, kHeadDim, 1, 1, kRowBlocks);
         PipeBarrier<PIPE_V>();
     }
 
@@ -475,19 +483,25 @@ private:
         const int32_t accepted = td_.hasAcceptedTokens ? accepted_.GetValue(batch) : 1;
         const uint64_t indexBase = td_.checkpointWidth ? batch * td_.checkpointWidth : start;
         const int32_t initial = indices_.GetValue(indexBase + static_cast<uint64_t>(accepted - 1));
-        LoadState(static_cast<uint64_t>(initial), head);
         const float aLog = td_.hasALog ? aLog_.GetValue(head) : 0.0f;
         const float bias = td_.hasDtBias ? bias_.GetValue(head) : 0.0f;
-        uint32_t src = 0;
+        // Each token retires both prior stores before queuing one new
+        // checkpoint. Load the next independent head into the free bank.
+        uint32_t src = statePending_[0] ? 1 : 0;
         for (uint32_t position = 0; position < length; position += kWindowTokens) {
             const uint32_t bank = (position / kWindowTokens) % kBufferCount;
             const uint32_t count = length - position < kWindowTokens ? length - position : kWindowTokens;
-            PrepareWindow(bank, batch, head, start + position, position, count, aLog, bias);
+            PrepareWindow(bank, batch, head, start + position, position, count, aLog, bias, initial, src);
+            if (position == 0) WaitState(src);
             for (uint32_t token = 0; token < count; ++token) {
                 ProcessToken(token, head, start + position + token, src, 1 - src);
                 src = 1 - src;
             }
         }
+    }
+
+    __aicore__ inline void ReleaseEvents()
+    {
         for (uint32_t bank = 0; bank < kBufferCount; ++bank) {
             if (statePending_[bank]) {
                 WaitFlag<HardEvent::MTE3_V>(stateFree_[bank]);
@@ -502,10 +516,6 @@ private:
                 rawPending_[bank] = false;
             }
         }
-    }
-
-    __aicore__ inline void ReleaseEvents()
-    {
         for (uint32_t bank = 0; bank < kBufferCount; ++bank) {
             for (uint32_t i = 0; i < kQkvInputCount; ++i) pipe_->ReleaseEventID<HardEvent::MTE2_V>(ready_[bank][i]);
             pipe_->ReleaseEventID<HardEvent::V_MTE2>(rawFree_[bank]);
@@ -517,7 +527,6 @@ private:
         pipe_->ReleaseEventID<HardEvent::S_V>(scalarToVector_);
         pipe_->ReleaseEventID<HardEvent::V_S>(vectorToScalar_);
         pipe_->ReleaseEventID<HardEvent::V_MTE2>(taskUbFree_);
-        pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(taskGmFree_);
     }
 
     RecurrentGatedDeltaRuleTilingData td_;
@@ -531,7 +540,7 @@ private:
     GlobalTensor<float> aLog_, bias_;
     TEventID ready_[kBufferCount][kQkvInputCount], rawFree_[kBufferCount];
     TEventID stateReady_[kBufferCount], stateFree_[kBufferCount], outReady_[kBufferCount], outFree_[kBufferCount];
-    TEventID scalarToVector_, vectorToScalar_, taskUbFree_, taskGmFree_;
+    TEventID scalarToVector_, vectorToScalar_, taskUbFree_;
     bool rawPending_[kBufferCount] = {false, false};
     bool statePending_[kBufferCount] = {false, false};
     bool outPending_[kBufferCount] = {false, false};
