@@ -451,6 +451,10 @@ private:
                       {1, 1, 0, kRowBlocks, 0, 1});
         }
         PipeBarrier<PIPE_V>();
+        const int32_t writeSlot = ub_.GetWithOffset<int32_t>(kWindowTokens, kWriteSlotsOffset).GetValue(token);
+        if constexpr (std::is_same<State, float>::value) {
+            CopyOutState(dst, static_cast<uint64_t>(writeSlot), head);
+        }
         auto output = ub_.GetWithOffset<float>(kHeadDim, kOutputOffset);
         DotRows(output, target, query, source);
         const uint32_t outBank = globalToken % kBufferCount;
@@ -460,10 +464,7 @@ private:
         }
         auto outputBf16 = ub_.GetWithOffset<bfloat16_t>(kHeadDim, kOutputBf16Offset + outBank * kBf16RowBytes);
         Cast(outputBf16, output, RoundMode::CAST_RINT, kHeadDim);
-        const int32_t writeSlot = ub_.GetWithOffset<int32_t>(kWindowTokens, kWriteSlotsOffset).GetValue(token);
-        if constexpr (std::is_same<State, float>::value) {
-            CopyOutState(dst, static_cast<uint64_t>(writeSlot), head);
-        } else {
+        if constexpr (!std::is_same<State, float>::value) {
             // Source was reclaimed on its preceding turn as a destination.
             // All V reads above must finish before its upper half is reused.
             PipeBarrier<PIPE_V>();

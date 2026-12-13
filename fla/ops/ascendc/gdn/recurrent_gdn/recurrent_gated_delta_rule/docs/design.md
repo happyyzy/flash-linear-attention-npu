@@ -49,8 +49,9 @@ g=None 时直接依据输入地址跳过 gate 读取，不在 tiling 中另存�
 `S_next=S_decay+outer(delta,k)`、`out=S_next@(q*scale)`；这里的行点积由 Vector
 乘法和固定归约实现。每行先计算前半行的乘积，再用 MulAddDst 累加后半行的乘积，
 最后用 WholeReduceSum 归约。状态在两份 FP32 bank 间交替，归约临时值复用已消费的 source bank。
-BF16 checkpoint 放到已消费 source bank 的上半区，FP32 checkpoint 直接使用目标 bank，
-只有 checkpoint 舍入，递推状态不量化。每个有效 token 的 out/State 各写回一次。
+FP32 状态更新后，MTE3 写回检查点，同时 Vector 读取同一份状态计算输出点积。
+BF16 检查点复用 source bank 的上半区，需要等点积使用完临时空间后再转换并写回。
+只有检查点舍入，递推状态不量化。每个有效 token 的 out/State 各写回一次。
 
 UB 总量沿用原固定布局 162240 字节，另检查 2048 字节保护余量。
 两份 State bank 位于 `[0,65536)` 和 `[65536,131072)`；BF16 快照分别复用每 bank 的
